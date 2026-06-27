@@ -6,7 +6,7 @@
 
 use core::future::poll_fn;
 use core::marker::PhantomData;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, Ordering};
 use core::task::Poll;
 
 use embassy_sync::waitqueue::AtomicWaker;
@@ -33,6 +33,21 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
         let regs = T::regs();
 
         let istr = regs.istr().read();
+
+        defmt::info!("usbisr istr={=u16:#x}", istr.0); // DEBUG
+
+        if istr.pmaovr() {
+            defmt::warn!("usbisr PMAOVR ep0epr={=u16:#x}", regs.epr(0).read().0); // DEBUG
+            let mut clear = regs::Istr(!0);
+            clear.set_pmaovr(false);
+            regs.istr().write_value(clear);
+        }
+        if istr.err() {
+            defmt::warn!("usbisr ERR"); // DEBUG
+            let mut clear = regs::Istr(!0);
+            clear.set_err(false);
+            regs.istr().write_value(clear);
+        }
 
         if istr.susp() {
             IRQ_SUSPEND.store(true, Ordering::Relaxed);
@@ -81,7 +96,20 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
         if istr.ctr() {
             let index = istr.ep_id() as usize;
             let mut epr = regs.epr(index).read();
+            defmt::info!(
+                "usbisr ctr ep{=usize} epr={=u16:#x} crx={=bool} setup={=bool} ctx={=bool}",
+                index,
+                epr.0,
+                epr.ctr_rx(),
+                epr.setup(),
+                epr.ctr_tx()
+            ); // DEBUG
             if epr.ctr_rx() {
+                // CH32 quirk: cache the received byte count from COUNT_RX, then restore
+                // COUNT_RX's buffer-size field (HW overwrote it) so the next RX is armed
+                // with a valid buffer instead of PMAOVR.
+                EP_OUT_RX_COUNT[index].store(btable::read_out_len::<T>(index) & 0x3ff, Ordering::Relaxed);
+                btable::restore_out_count::<T>(index);
                 if index == 0 && epr.setup() {
                     EP0_SETUP.store(true, Ordering::Relaxed);
                 }
@@ -110,6 +138,14 @@ const USBRAM_ALIGN: usize = 2;
 const NEW_AW: AtomicWaker = AtomicWaker::new();
 static BUS_WAKER: AtomicWaker = NEW_AW;
 static EP0_SETUP: AtomicBool = AtomicBool::new(false);
+// CH32 USBD quirk: on RX the hardware overwrites the WHOLE COUNT_RX (including the
+// BL_SIZE/NUM_BLOCK buffer-size field) with the received byte count, unlike STM32
+// which preserves the size bits. So we cache the per-EP size encoding and the last
+// received count, restore the size field after every reception, and read the length
+// from the cache. Without this, COUNT_RX decays to 0 and every later RX → PMAOVR.
+const NEW_AU16: AtomicU16 = AtomicU16::new(0);
+static EP_OUT_LEN_BITS: [AtomicU16; EP_COUNT] = [NEW_AU16; EP_COUNT];
+static EP_OUT_RX_COUNT: [AtomicU16; EP_COUNT] = [NEW_AU16; EP_COUNT];
 static EP_IN_WAKERS: [AtomicWaker; EP_COUNT] = [NEW_AW; EP_COUNT];
 static EP_OUT_WAKERS: [AtomicWaker; EP_COUNT] = [NEW_AW; EP_COUNT];
 static IRQ_RESET: AtomicBool = AtomicBool::new(false);
@@ -165,6 +201,14 @@ mod btable {
     pub(super) fn write_out<T: Instance>(index: usize, addr: u16, max_len_bits: u16) {
         USBRAM.mem(index * 4 + 2).write_value(addr);
         USBRAM.mem(index * 4 + 3).write_value(max_len_bits);
+        super::EP_OUT_LEN_BITS[index].store(max_len_bits, core::sync::atomic::Ordering::Relaxed);
+    }
+
+    /// CH32 quirk: restore COUNT_RX's buffer-size field (clobbered by the hardware on
+    /// each reception) so the next RX has a valid buffer instead of asserting PMAOVR.
+    pub(super) fn restore_out_count<T: Instance>(index: usize) {
+        let bits = super::EP_OUT_LEN_BITS[index].load(core::sync::atomic::Ordering::Relaxed);
+        USBRAM.mem(index * 4 + 3).write_value(bits);
     }
 
     pub(super) fn read_out_len<T: Instance>(index: usize) -> u16 {
@@ -424,6 +468,8 @@ impl<'d, T: Instance> driver::Driver<'d> for Driver<'d, T> {
             w.set_suspm(true);
             w.set_wkupm(true);
             w.set_ctrm(true);
+            w.set_pmaovrm(true); // DEBUG: interrupt on packet-memory overrun
+            w.set_errm(true); // DEBUG: interrupt on bus error
         });
 
         unsafe {
@@ -485,11 +531,26 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
                     w.set_add(0);
                 });
 
-                regs.epr(0).write(|w| {
+                // CH32 fix: arm EP0 RX = VALID (and TX = NAK) after reset so the first
+                // SETUP is received into USBRAM. STAT_RX/STAT_TX are write-1-to-TOGGLE,
+                // so a blind `write(VALID)` lands on the wrong state from a non-DISABLED
+                // base (observed: NAK -> STALL). Use the read-XOR dance to reach VALID
+                // reliably. COUNT_RX must already be restored (above) or the SETUP PMAOVRs.
+                btable::restore_out_count::<T>(0);
+                {
+                    let r = regs.epr(0).read();
+                    let mut w = invariant(r);
                     w.set_ep_type(EpType::CONTROL);
-                    w.set_stat_rx(Stat::NAK);
-                    w.set_stat_tx(Stat::NAK);
-                });
+                    w.set_stat_rx(Stat::from_bits(r.stat_rx().to_bits() ^ Stat::VALID.to_bits()));
+                    w.set_stat_tx(Stat::from_bits(r.stat_tx().to_bits() ^ Stat::NAK.to_bits()));
+                    regs.epr(0).write_value(w);
+                }
+
+                defmt::info!(
+                    "usbreset ep0 epr={=u16:#x} count0rx={=u16:#x}",
+                    regs.epr(0).read().0,
+                    USBRAM.mem(3).read()
+                ); // DEBUG
 
                 for i in 1..EP_COUNT {
                     regs.epr(i).write(|w| {
@@ -655,7 +716,8 @@ impl<'d, T: Instance, D> Endpoint<'d, T, D> {
 
     fn read_data(&mut self, buf: &mut [u8]) -> Result<usize, EndpointError> {
         let index = self.info.addr.index();
-        let rx_len = btable::read_out_len::<T>(index) as usize & 0x3FF;
+        // The received count is cached by the ISR before COUNT_RX is restored (CH32 quirk).
+        let rx_len = EP_OUT_RX_COUNT[index].load(Ordering::Relaxed) as usize & 0x3FF;
         if rx_len > buf.len() {
             return Err(EndpointError::BufferOverflow);
         }
@@ -793,6 +855,22 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
     }
 
     async fn setup(&mut self) -> [u8; 8] {
+        // CH32 fix: re-arm EP0 RX = VALID before waiting for the next SETUP. After a
+        // control transfer STAT_RX is left NAK; CH32 PMAOVRs a SETUP that arrives at
+        // NAK (STM32 accepts it), so without re-arming, every SETUP after the first is
+        // dropped and the host loops on GET_DESCRIPTOR, never reaching SET_ADDRESS.
+        {
+            let regs = T::regs();
+            if !EP0_SETUP.load(Ordering::Relaxed) {
+                btable::restore_out_count::<T>(0);
+                let r = regs.epr(0).read();
+                if r.stat_rx() != Stat::VALID {
+                    let mut w = invariant(r);
+                    w.set_stat_rx(Stat::from_bits(r.stat_rx().to_bits() ^ Stat::VALID.to_bits()));
+                    regs.epr(0).write_value(w);
+                }
+            }
+        }
         loop {
             poll_fn(|cx| {
                 EP_OUT_WAKERS[0].register(cx.waker());
