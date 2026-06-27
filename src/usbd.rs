@@ -855,22 +855,6 @@ impl<'d, T: Instance> driver::ControlPipe for ControlPipe<'d, T> {
     }
 
     async fn setup(&mut self) -> [u8; 8] {
-        // CH32 fix: re-arm EP0 RX = VALID before waiting for the next SETUP. After a
-        // control transfer STAT_RX is left NAK; CH32 PMAOVRs a SETUP that arrives at
-        // NAK (STM32 accepts it), so without re-arming, every SETUP after the first is
-        // dropped and the host loops on GET_DESCRIPTOR, never reaching SET_ADDRESS.
-        {
-            let regs = T::regs();
-            if !EP0_SETUP.load(Ordering::Relaxed) {
-                btable::restore_out_count::<T>(0);
-                let r = regs.epr(0).read();
-                if r.stat_rx() != Stat::VALID {
-                    let mut w = invariant(r);
-                    w.set_stat_rx(Stat::from_bits(r.stat_rx().to_bits() ^ Stat::VALID.to_bits()));
-                    regs.epr(0).write_value(w);
-                }
-            }
-        }
         loop {
             poll_fn(|cx| {
                 EP_OUT_WAKERS[0].register(cx.waker());
