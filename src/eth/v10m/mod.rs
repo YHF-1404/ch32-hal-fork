@@ -21,6 +21,9 @@ use crate::interrupt;
 
 const MTU: usize = 1514;
 
+/// `MAMXFL` / max frame (ETH_HEADER + VLAN + payload + CRC), per WCH EVT.
+const ETH_MAX_PACKET_SIZE: u16 = 1536;
+
 /// The `embassy-net` device type for the CH32V208 10M Ethernet driver.
 pub type Device<'d> = ch::Device<'d, MTU>;
 
@@ -139,17 +142,18 @@ impl<'d, P: PHY> Runner<'d, P> {
                 let buf = tx_chan.tx_buf().await;
                 let len = buf.len();
 
-                // Point hardware at this buffer
-                mac.etxst().write(|w| w.set_etxst(buf.as_ptr() as u16));
+                // Length first, then source address (WCH EVT order), then trigger.
                 mac.etxln().write(|w| w.set_etxln(len as u16));
+                mac.etxst().write(|w| w.set_etxst(buf.as_ptr() as u16));
+                mac.econ1().modify(|w| w.set_tx_rts(true));
 
-                // Trigger transmission
-                mac.econ1().modify(|w| {
-                    w.set_tx_rts(true);
-                });
-
-                // Wait for TX complete interrupt
-                TX_CH.receive().await;
+                // BUSY-POLL TX completion instead of awaiting the TXIF interrupt: on
+                // this silicon the TX DMA underruns if the core sleeps (WFI) during
+                // the transfer — when idle the embassy executor WFIs, which starves
+                // the DMA so only the first word(s) of the frame reach the wire. A
+                // busy poll keeps the core active for the (≤~1.2 ms) transmit window.
+                // TXRTS self-clears on completion.
+                while mac.econ1().read().tx_rts() {}
 
                 // Tell the channel we're done with this buffer
                 tx_chan.tx_done();
@@ -227,63 +231,93 @@ pub async fn new<'d, P: PHY, const N_RX: usize, const N_TX: usize>(
         return Err(InitError::CoreFrequencyInvalid);
     }
 
-    // Enable built-in 10M PHY clock
-    extend.ctr().modify(|w| w.set_eth_10m_en(true));
+    // CH32V208 (D8W): the internal 10M ETH requires the PLL in its "VCO = HSE/2 ×
+    // mul = 240 MHz" mode, which on this silicon is selected by USBPRE = DIV5
+    // (RCC_CFGR0[23:22]) — the same value WCH's EVT `SetSysClockTo120_HSE` sets in
+    // its `#if CH32V20x_D8W` branch. Without it the ETH clock mode is wrong: the
+    // link flaps and the TX DMA streams only the first word(s) of each buffer.
+    // `ch32_hal::rcc` doesn't express USBPRE for the ETH regime, and USBPRE can only
+    // change while the PLL is stopped, so do the minimal HSI bounce here (the rest
+    // of the PLL config from `init()` is already correct). Only when SYSCLK is PLL.
+    {
+        use crate::pac::rcc::vals::{Sw, Usbpre};
+        if rcc.cfgr0().read().sws() == Sw::PLL && rcc.cfgr0().read().usbpre() != Usbpre::DIV5 {
+            rcc.ctlr().modify(|w| w.set_hsion(true));
+            while !rcc.ctlr().read().hsirdy() {}
+            rcc.cfgr0().modify(|w| w.set_sw(Sw::HSI));
+            while rcc.cfgr0().read().sws() != Sw::HSI {}
+            rcc.ctlr().modify(|w| w.set_pllon(false));
+            rcc.cfgr0().modify(|w| w.set_usbpre(Usbpre::DIV5));
+            rcc.ctlr().modify(|w| w.set_pllon(true));
+            while !rcc.ctlr().read().pllrdy() {}
+            rcc.cfgr0().modify(|w| w.set_sw(Sw::PLL));
+            while rcc.cfgr0().read().sws() != Sw::PLL {}
+        }
+    }
 
-    // Reset RX and TX paths
-    mac.econ1().write(|w| {
-        w.set_rx_rst(true);
-        w.set_tx_rst(true);
-    });
-    Timer::after_micros(1).await;
+    // ---- Faithful port of WCH EVT `ETH_Configuration` (MAC_RAW/NetLib) ----
+    // Order and register values mirror the vendor driver exactly. Deviating from
+    // it (full-register writes that clobber PHY-analog reset bits, enabling the
+    // 10M PHY before configuring the MAC, rx_must=6 instead of 5) leaves the TX
+    // DMA fetching only the first 8 bytes of each buffer. Use RMW everywhere the
+    // vendor does, and enable EXTEN_ETH_10M_EN LAST.
 
-    // Release reset
-    mac.econ1().write(|_w| {});
-    Timer::after_micros(1).await;
-
-    // Clear all interrupt flags
-    mac.eir().write(|w| w.0 = 0xff);
-
-    // Configure transmitter
-    mac.econ2().write(|w| {
-        w.set_tx(false); // enable transmitter (active low)
-        w.set_rx_must(0b110); // reserved value, must be written 0b110
-    });
-
-    // Configure MAC layer
-    mac.macon2().modify(|w| {
-        w.set_padcfg(0b001); // pad short packets to 64 bytes
-        w.set_txcrcen(true); // append CRC
-        w.set_fuldpx(true); // full duplex
-    });
-
-    // Configure receive filter
-    mac.erxfcon().write(|w| {
-        w.set_en(false); // disable receive filtering
-        w.set_bcen(true); // receive broadcast
-        w.set_hten(true); // hash table filter
-        w.set_mcen(true); // receive multicast
-        w.set_mpen(true); // magic packet
-        w.set_ucen(true); // unicast matching MAC
-        w.set_crcen(true); // CRC check
-    });
-
-    // Configure and enable interrupts
+    // Interrupts: all sources + 50 Ohm RX termination.
     mac.eie().write(|w| {
-        w.set_intie(true); // global interrupt enable
-        w.set_rxie(true); // receive interrupt
-        w.set_linkie(true); // link change interrupt
-        w.set_txie(true); // transmit done interrupt
-        w.set_r_en50(true); // enable 50 Ohm termination resistor on RX
+        w.set_intie(true);
+        w.set_rxie(true);
+        w.set_linkie(true);
+        w.set_txie(true);
+        w.set_txerie(true);
+        w.set_rxerie(true);
+        w.set_r_en50(true);
     });
 
-    // Set MAC address (register order: maadr0 = byte 5, maadr5 = byte 0)
+    // Clear interrupt flags + latched status (INT|BUFER are write-1-to-clear).
+    mac.eir().write(|w| w.0 = 0xff);
+    mac.estat().modify(|w| {
+        w.set_int(true);
+        w.set_bufer(true);
+    });
+
+    // Reset the transceiver datapath, then release.
+    mac.econ1().modify(|w| {
+        w.set_tx_rst(true);
+        w.set_rx_rst(true);
+    });
+    mac.econ1().modify(|w| {
+        w.set_tx_rst(false);
+        w.set_rx_rst(false);
+    });
+
+    // Receive filtering off (accept everything; the channel/host filters).
+    mac.erxfcon().write(|w| w.0 = 0);
+
+    // MAC address (register order: maadr0 = byte 5 … maadr5 = byte 0).
     mac.maadr0().write(|w| w.set_maadr(mac_addr[5]));
     mac.maadr1().write(|w| w.set_maadr(mac_addr[4]));
     mac.maadr2().write(|w| w.set_maadr(mac_addr[3]));
     mac.maadr3().write(|w| w.set_maadr(mac_addr[2]));
     mac.maadr4().write(|w| w.set_maadr(mac_addr[1]));
     mac.maadr5().write(|w| w.set_maadr(mac_addr[0]));
+
+    // MAC layer: RX enable, pad short frames to 60B (PADCFG_AUTO_3 = 1<<5),
+    // append CRC, no jumbo, full duplex. RMW to preserve reset bits.
+    mac.macon1().modify(|w| w.set_marxen(true));
+    mac.macon2().modify(|w| {
+        w.set_padcfg(0b001);
+        w.set_txcrcen(true);
+        w.set_hfrmen(false);
+        w.set_fuldpx(true);
+    });
+    mac.mamxfl().write(|w| w.set_mamxfl(ETH_MAX_PACKET_SIZE));
+
+    // ECON2 PHY-analog: rx_must = 0b101 (vendor value). RMW — a full write would
+    // zero the PHY-analog reset bits and break the TX datapath.
+    mac.econ2().modify(|w| w.set_rx_must(0b101));
+
+    // Enable the built-in 10M PHY clock LAST (after the MAC is fully configured).
+    extend.ctr().modify(|w| w.set_eth_10m_en(true));
 
     fence(Ordering::SeqCst);
 
