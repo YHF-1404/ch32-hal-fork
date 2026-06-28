@@ -34,16 +34,12 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
 
         let istr = regs.istr().read();
 
-        defmt::info!("usbisr istr={=u16:#x}", istr.0); // DEBUG
-
         if istr.pmaovr() {
-            defmt::warn!("usbisr PMAOVR ep0epr={=u16:#x}", regs.epr(0).read().0); // DEBUG
             let mut clear = regs::Istr(!0);
             clear.set_pmaovr(false);
             regs.istr().write_value(clear);
         }
         if istr.err() {
-            defmt::warn!("usbisr ERR"); // DEBUG
             let mut clear = regs::Istr(!0);
             clear.set_err(false);
             regs.istr().write_value(clear);
@@ -96,14 +92,6 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
         if istr.ctr() {
             let index = istr.ep_id() as usize;
             let mut epr = regs.epr(index).read();
-            defmt::info!(
-                "usbisr ctr ep{=usize} epr={=u16:#x} crx={=bool} setup={=bool} ctx={=bool}",
-                index,
-                epr.0,
-                epr.ctr_rx(),
-                epr.setup(),
-                epr.ctr_tx()
-            ); // DEBUG
             if epr.ctr_rx() {
                 // CH32 quirk: cache the received byte count from COUNT_RX, then restore
                 // COUNT_RX's buffer-size field (HW overwrote it) so the next RX is armed
@@ -545,12 +533,6 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
                     w.set_stat_tx(Stat::from_bits(r.stat_tx().to_bits() ^ Stat::NAK.to_bits()));
                     regs.epr(0).write_value(w);
                 }
-
-                defmt::info!(
-                    "usbreset ep0 epr={=u16:#x} count0rx={=u16:#x}",
-                    regs.epr(0).read().0,
-                    USBRAM.mem(3).read()
-                ); // DEBUG
 
                 for i in 1..EP_COUNT {
                     regs.epr(i).write(|w| {
