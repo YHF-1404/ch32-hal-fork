@@ -28,6 +28,17 @@ pub struct InterruptHandler<T: Instance> {
     _phantom: PhantomData<T>,
 }
 
+// DEBUG (sd-adc-v2 USB-wedge forensics, NOT for upstream): event counters read
+// out-of-band via `wlink dump` at the symbol addresses (no RTT on the node).
+// PMAOVR≫0 ⇒ internal PMA starvation (the CH32V208-D8W WFI/ETH-DMA bug family);
+// ERR≫0 with PMAOVR≈0 ⇒ wire-level corruption (external RF coupling).
+#[no_mangle]
+pub static USBD_PMAOVR_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[no_mangle]
+pub static USBD_ERR_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+#[no_mangle]
+pub static USBD_CTR_COUNT: core::sync::atomic::AtomicU32 = core::sync::atomic::AtomicU32::new(0);
+
 impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandler<T> {
     unsafe fn on_interrupt() {
         let regs = T::regs();
@@ -35,30 +46,30 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
         let istr = regs.istr().read();
 
         if istr.pmaovr() {
+            USBD_PMAOVR_COUNT.fetch_add(1, Ordering::Relaxed);
             let mut clear = regs::Istr(!0);
             clear.set_pmaovr(false);
             regs.istr().write_value(clear);
         }
         if istr.err() {
+            USBD_ERR_COUNT.fetch_add(1, Ordering::Relaxed);
             let mut clear = regs::Istr(!0);
             clear.set_err(false);
             regs.istr().write_value(clear);
         }
 
         if istr.susp() {
-            IRQ_SUSPEND.store(true, Ordering::Relaxed);
-            regs.cntr().modify(|w| {
-                w.set_fsusp(true);
-                w.set_lpmode(true);
-            });
-
-            // Write 0 to clear.
+            // FALSE-SUSPEND TRAP (CH32V208-D8W, sd-adc-v2): a nearby-RF glitch can make
+            // the SIE miss SOFs for >3 ms and raise SUSP even though the host never
+            // stopped the bus. Entering FSUSP+LPMODE then turns the transceiver half
+            // off; since the host never suspended, no resume-K ever comes, WKUP never
+            // fires, and the device is deaf until a chip reset (host sees an EPROTO
+            // storm and kills the slot). This gateway is bus/probe-powered and does
+            // not need suspend power savings, so: do NOT enter suspend at all — just
+            // clear the flag. Real suspends simply leave the device running.
             let mut clear = regs::Istr(!0);
             clear.set_susp(false);
             regs.istr().write_value(clear);
-
-            // Wake main thread.
-            BUS_WAKER.wake();
         }
 
         if istr.wkup() {
@@ -90,6 +101,7 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
         }
 
         if istr.ctr() {
+            USBD_CTR_COUNT.fetch_add(1, Ordering::Relaxed); // DEBUG: transaction baseline
             let index = istr.ep_id() as usize;
             let mut epr = regs.epr(index).read();
             if epr.ctr_rx() {
@@ -618,6 +630,23 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
     fn endpoint_set_enabled(&mut self, ep_addr: EndpointAddress, enabled: bool) {
         // This can race, so do a retry loop.
         let reg = T::regs().epr(ep_addr.index() as _);
+        // Force DATA0 on (re)enable. DTOG is toggle-on-write-1, so writing back the
+        // CURRENT bit value clears it (1^1=0, 0 stays 0). Without this, a host
+        // re-SET_CONFIGURATION resets the host's data toggle while ours keeps the
+        // previous session's parity — every subsequent transfer on the endpoint is
+        // then ACKed by the SIE but silently discarded as a "duplicate" per the USB
+        // spec. Observed on-board as: only the FIRST host session per power-cycle
+        // could deliver bulk OUT data; later sessions' writes "succeeded" host-side
+        // and never reached the firmware.
+        if enabled {
+            let r = reg.read();
+            let mut w = invariant(r);
+            match ep_addr.direction() {
+                Direction::In => w.set_dtog_tx(r.dtog_tx()),
+                Direction::Out => w.set_dtog_rx(r.dtog_rx()),
+            }
+            reg.write_value(w);
+        }
         match ep_addr.direction() {
             Direction::In => {
                 loop {
