@@ -104,6 +104,7 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
             USBD_CTR_COUNT.fetch_add(1, Ordering::Relaxed); // DEBUG: transaction baseline
             let index = istr.ep_id() as usize;
             let mut epr = regs.epr(index).read();
+            let mut stream_refill = false;
             if epr.ctr_rx() {
                 // CH32 quirk: cache the received byte count from COUNT_RX, then restore
                 // COUNT_RX's buffer-size field (HW overwrote it) so the next RX is armed
@@ -116,6 +117,11 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
                 EP_OUT_WAKERS[index].wake();
             }
             if epr.ctr_tx() {
+                // Streaming fast path: this endpoint just finished a packet — refill
+                // it right here (after the CTR-clear epilogue below) instead of
+                // round-tripping through the executor. The wake still fires: it is
+                // the ring-space signal for a producer parked in stream_write.
+                stream_refill = stream_tx::STATE.ep.load(Ordering::Relaxed) as usize == index;
                 EP_IN_WAKERS[index].wake();
             }
             epr.set_dtog_rx(false);
@@ -125,6 +131,12 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
             epr.set_ctr_rx(!epr.ctr_rx());
             epr.set_ctr_tx(!epr.ctr_tx());
             regs.epr(index).write_value(epr);
+            if stream_refill {
+                // Endpoint state is NAK here (hardware sets it on completion, the
+                // epilogue cleared only CTR). Loads the next packet and re-arms;
+                // on an empty ring it disarms and the next stream_write kicks.
+                stream_tx::fill_and_arm::<T>(index);
+            }
         }
     }
 }
@@ -151,6 +163,151 @@ static EP_OUT_WAKERS: [AtomicWaker; EP_COUNT] = [NEW_AW; EP_COUNT];
 static IRQ_RESET: AtomicBool = AtomicBool::new(false);
 static IRQ_SUSPEND: AtomicBool = AtomicBool::new(false);
 static IRQ_RESUME: AtomicBool = AtomicBool::new(false);
+
+/// STREAMING TX FAST PATH (sd-adc-v2 LOCAL PATCH, opt-in per endpoint).
+///
+/// The trait-level `EndpointIn::write` path costs TWO executor round-trips per
+/// 64 B packet (CTR ISR → waker → executor poll → PMA copy → arm). On the
+/// CH32V208 gateway that turnaround measured ≈65 µs, capping a bulk IN stream
+/// at ~550-600 KB/s regardless of read size — far below the 12 Mb/s bus. This
+/// module refills the endpoint's PMA buffer directly INSIDE the CTR_TX
+/// interrupt from a lock-free SPSC byte ring, removing the executor from the
+/// per-packet path entirely; the expected gap between packets drops to the ISR
+/// latency (~2 µs), i.e. a ~1.3 MB/s ceiling on a full-speed bus.
+///
+/// Semantics differ deliberately from `EndpointIn::write`:
+///   - [`Endpoint::stream_write`] pushes BYTES; packetisation is decoupled from
+///     call granularity. While the ring holds ≥ MPS bytes the wire carries
+///     max-size packets back-to-back; when the ring drains below MPS the tail
+///     goes out as a SHORT packet (flush) so a host bulk read terminates
+///     promptly instead of waiting for a buffer-full. Consumers must treat the
+///     pipe as a byte STREAM (frame boundaries are NOT packet boundaries).
+///   - One streaming endpoint per device (single global state; EP0 never
+///     streams, so index 0 doubles as "off").
+///   - The ring resets on `endpoint_set_enabled(true)` — a new host session
+///     never sees the tail of a frame cut by the previous one.
+mod stream_tx {
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU8, AtomicUsize, Ordering};
+
+    use super::EP_COUNT;
+
+    /// Power of two; 4 KiB ≈ 5 ms of buffering at the 792 KB/s design load.
+    pub(super) const RING_SIZE: usize = 4096;
+    const MASK: usize = RING_SIZE - 1;
+
+    pub(super) struct State {
+        ring: UnsafeCell<[u8; RING_SIZE]>,
+        /// Producer index (masked). Written only by `stream_write`.
+        head: AtomicUsize,
+        /// Consumer index (masked). Written only by the CTR ISR / armed kick.
+        tail: AtomicUsize,
+        /// Streaming endpoint index; 0 = fast path off.
+        pub(super) ep: AtomicU8,
+        pma_addr: AtomicU16,
+        mps: AtomicU16,
+        /// A packet is loaded in the PMA with STAT_TX armed (VALID). Guards the
+        /// producer kick; only mutated inside a critical section or the ISR
+        /// (which cannot nest — INTSYSCR.INESTEN is off in this firmware).
+        armed: AtomicBool,
+    }
+    // SAFETY: the ring is a strict SPSC — `head` guards producer writes,
+    // `tail` guards consumer reads, both single-writer with acquire/release
+    // pairing; the UnsafeCell regions the two sides touch never overlap.
+    unsafe impl Sync for State {}
+
+    pub(super) static STATE: State = State {
+        ring: UnsafeCell::new([0; RING_SIZE]),
+        head: AtomicUsize::new(0),
+        tail: AtomicUsize::new(0),
+        ep: AtomicU8::new(0),
+        pma_addr: AtomicU16::new(0),
+        mps: AtomicU16::new(64),
+        armed: AtomicBool::new(false),
+    };
+
+    #[inline]
+    pub(super) fn avail() -> usize {
+        (STATE.head.load(Ordering::Acquire).wrapping_sub(STATE.tail.load(Ordering::Relaxed))) & MASK
+    }
+
+    #[inline]
+    pub(super) fn free() -> usize {
+        RING_SIZE - 1 - ((STATE.head.load(Ordering::Relaxed).wrapping_sub(STATE.tail.load(Ordering::Acquire))) & MASK)
+    }
+
+    #[inline]
+    pub(super) fn armed() -> bool {
+        STATE.armed.load(Ordering::Relaxed)
+    }
+
+    /// (Re)register endpoint `index` as the streaming endpoint and reset the ring.
+    pub(super) fn configure(index: usize, pma_addr: u16, mps: u16) {
+        critical_section::with(|_| {
+            STATE.ep.store(0, Ordering::Relaxed); // fence the ISR out during reset
+            STATE.head.store(0, Ordering::Relaxed);
+            STATE.tail.store(0, Ordering::Relaxed);
+            STATE.armed.store(false, Ordering::Relaxed);
+            STATE.pma_addr.store(pma_addr, Ordering::Relaxed);
+            STATE.mps.store(mps, Ordering::Relaxed);
+            STATE.ep.store(index as u8, Ordering::Release);
+        });
+    }
+
+    /// Reset the ring (endpoint re-enable / bus reset): drop queued bytes so a
+    /// fresh host session starts on a frame boundary, and disarm.
+    pub(super) fn reset_ring() {
+        STATE.head.store(0, Ordering::Relaxed);
+        STATE.tail.store(0, Ordering::Relaxed);
+        STATE.armed.store(false, Ordering::Relaxed);
+    }
+
+    /// Copy `buf` into the ring at `head`. Caller must have checked `free()`.
+    pub(super) fn push(buf: &[u8]) {
+        let head = STATE.head.load(Ordering::Relaxed);
+        let ring = unsafe { &mut *STATE.ring.get() };
+        for (i, &b) in buf.iter().enumerate() {
+            ring[(head + i) & MASK] = b;
+        }
+        STATE.head.store((head + buf.len()) & MASK, Ordering::Release);
+    }
+
+    /// Pop ≤ MPS bytes into the endpoint's PMA buffer, set COUNT_TX and arm
+    /// STAT_TX=VALID. Returns false (and disarms) when the ring is empty.
+    ///
+    /// Caller context: the CTR_TX interrupt (endpoint just completed → NAK), or
+    /// a producer kick inside a critical section with `armed == false`. Both
+    /// guarantee the endpoint is NOT mid-transmission.
+    pub(super) fn fill_and_arm<T: super::Instance>(index: usize) -> bool {
+        debug_assert!(index != 0 && index < EP_COUNT);
+        let n = avail().min(STATE.mps.load(Ordering::Relaxed) as usize);
+        if n == 0 {
+            STATE.armed.store(false, Ordering::Relaxed);
+            return false;
+        }
+        let tail = STATE.tail.load(Ordering::Relaxed);
+        let cell0 = STATE.pma_addr.load(Ordering::Relaxed) as usize / super::USBRAM_ALIGN;
+        let ring = unsafe { &*STATE.ring.get() };
+        let mut i = 0;
+        while i < n {
+            let b0 = ring[(tail + i) & MASK];
+            let b1 = if i + 1 < n { ring[(tail + i + 1) & MASK] } else { 0 };
+            crate::pac::USBRAM.mem(cell0 + i / 2).write_value(u16::from_le_bytes([b0, b1]));
+            i += 2;
+        }
+        STATE.tail.store((tail + n) & MASK, Ordering::Release);
+        super::btable::write_in_len::<T>(index, 0, n as u16);
+
+        // Arm: read-XOR to reach VALID from the current state (write-1-to-toggle).
+        let regs = T::regs();
+        let r = regs.epr(index).read();
+        let mut w = super::invariant(r);
+        w.set_stat_tx(super::Stat::from_bits(r.stat_tx().to_bits() ^ super::Stat::VALID.to_bits()));
+        regs.epr(index).write_value(w);
+        STATE.armed.store(true, Ordering::Relaxed);
+        true
+    }
+}
 
 fn convert_type(t: EndpointType) -> EpType {
     match t {
@@ -649,6 +806,13 @@ impl<'d, T: Instance> driver::Bus for Bus<'d, T> {
         }
         match ep_addr.direction() {
             Direction::In => {
+                // Streaming endpoint: a (re)enable is a session boundary — drop any
+                // queued bytes (the tail of a frame cut by the old session would
+                // desync the new reader) and disarm so the next stream_write kicks
+                // a fresh packet.
+                if enabled && stream_tx::STATE.ep.load(Ordering::Relaxed) as usize == ep_addr.index() {
+                    critical_section::with(|_| stream_tx::reset_ring());
+                }
                 loop {
                     let want_stat = match enabled {
                         false => Stat::DISABLED,
@@ -754,6 +918,60 @@ impl<'d, T: Instance> driver::Endpoint for Endpoint<'d, T, In> {
             }
         })
         .await;
+    }
+}
+
+impl<'d, T: Instance> Endpoint<'d, T, In> {
+    /// Register this endpoint as the device's ONE streaming-TX endpoint (see
+    /// [`stream_tx`]). Call once after `Builder::build()`; from then on feed it
+    /// with [`Self::stream_write`] instead of `EndpointIn::write`. EP0 cannot
+    /// stream.
+    pub fn enable_stream_tx(&mut self) {
+        let index = self.info.addr.index();
+        assert!(index != 0, "EP0 cannot be the streaming endpoint");
+        stream_tx::configure(index, self.buf.addr, self.info.max_packet_size);
+    }
+
+    /// Queue `buf` into the streaming TX ring, awaiting ring space as needed;
+    /// the CTR_TX interrupt drains the ring onto the wire packet-by-packet with
+    /// no executor involvement. Returns `Disabled` if the endpoint goes down
+    /// (bus reset / host gone) — pending ring bytes are dropped at the next
+    /// session's enable.
+    pub async fn stream_write(&mut self, buf: &[u8]) -> Result<(), EndpointError> {
+        let index = self.info.addr.index();
+        debug_assert_eq!(stream_tx::STATE.ep.load(Ordering::Relaxed) as usize, index);
+        let mut off = 0;
+        loop {
+            // Push as much as fits right now (woken per completed packet).
+            let pushed = poll_fn(|cx| {
+                EP_IN_WAKERS[index].register(cx.waker());
+                if T::regs().epr(index).read().stat_tx() == Stat::DISABLED {
+                    return Poll::Ready(Err(EndpointError::Disabled));
+                }
+                let free = stream_tx::free();
+                if free == 0 {
+                    return Poll::Pending;
+                }
+                let n = free.min(buf.len() - off);
+                stream_tx::push(&buf[off..off + n]);
+                Poll::Ready(Ok(n))
+            })
+            .await?;
+            off += pushed;
+
+            // Kick the pump if it is idle (ring was empty when the ISR last ran).
+            // The critical section excludes the CTR ISR, so `armed` cannot change
+            // underneath the check-then-fill.
+            critical_section::with(|_| {
+                if !stream_tx::armed() && T::regs().epr(index).read().stat_tx() == Stat::NAK {
+                    stream_tx::fill_and_arm::<T>(index);
+                }
+            });
+
+            if off == buf.len() {
+                return Ok(());
+            }
+        }
     }
 }
 
