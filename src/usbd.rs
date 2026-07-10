@@ -126,6 +126,9 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
             let mut epr = regs.epr(index).read();
             let mut stream_refill = false;
             if epr.ctr_rx() {
+                // Host-clock ping (B2): stamp this OUT completion first if the
+                // endpoint is gated for it (no-op otherwise — one load+compare).
+                sof_capture::maybe_stamp_rx(index);
                 // CH32 quirk: cache the received byte count from COUNT_RX, then restore
                 // COUNT_RX's buffer-size field (HW overwrote it) so the next RX is armed
                 // with a valid buffer instead of PMAOVR.
@@ -363,7 +366,7 @@ mod stream_tx {
 /// cross-check bridges those.
 pub mod sof_capture {
     use core::cell::UnsafeCell;
-    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU8, AtomicUsize, Ordering};
 
     /// One raw SOF observation: SysTick CNT latched at the ISR head + the
     /// software frame counter (low 11 bits, mod-2048 like the wire format).
@@ -401,6 +404,15 @@ pub mod sof_capture {
         pending_adj: AtomicU32,
         /// How many resync corrections have been applied (diagnostics).
         resyncs: AtomicU32,
+        /// Bulk-OUT arrival stamping for the host-clock ping (B2): endpoint
+        /// index whose CTR_RX completions get stamped (0 = off; EP0 never
+        /// carries pings).
+        rx_ep: AtomicU8,
+        /// Seqlock generation for `rx_cnt` (odd = ISR mid-write). Single
+        /// writer = the USB ISR.
+        rx_gen: AtomicU32,
+        /// Latest gated OUT-completion SysTick count (seqlock-protected).
+        rx_cnt: UnsafeCell<u64>,
     }
     // SAFETY: strict SPSC — `head` guards producer writes, `tail` guards
     // consumer reads, acquire/release paired; the slot regions the two sides
@@ -416,6 +428,9 @@ pub mod sof_capture {
         fn_sw: AtomicU32::new(0),
         pending_adj: AtomicU32::new(0),
         resyncs: AtomicU32::new(0),
+        rx_ep: AtomicU8::new(0),
+        rx_gen: AtomicU32::new(0),
+        rx_cnt: UnsafeCell::new(0),
     };
 
     /// Whether [`enable`] has run (checked by the ISR arm and by
@@ -516,6 +531,41 @@ pub mod sof_capture {
     /// Samples dropped on ring overflow since boot.
     pub fn overflow_count() -> u32 {
         STATE.overflow.load(Ordering::Relaxed)
+    }
+
+    /// ISR-context: stamp a bulk-OUT completion on the gated endpoint —
+    /// the shared physical event of the host-clock ping (B2). Seqlock write
+    /// (single writer = this ISR; odd generation = mid-write).
+    #[inline]
+    pub(super) fn maybe_stamp_rx(ep_index: usize) {
+        if STATE.rx_ep.load(Ordering::Relaxed) as usize != ep_index {
+            return;
+        }
+        let cnt = now64();
+        let g = STATE.rx_gen.load(Ordering::Relaxed);
+        STATE.rx_gen.store(g.wrapping_add(1), Ordering::Relaxed);
+        unsafe { *STATE.rx_cnt.get() = cnt };
+        STATE.rx_gen.store(g.wrapping_add(2), Ordering::Release);
+    }
+
+    /// Latest gated bulk-OUT arrival stamp (raw SysTick CNT; 0 before the
+    /// first stamp). Seqlock read — safe from thread context.
+    pub fn last_rx_stamp() -> u64 {
+        loop {
+            let g1 = STATE.rx_gen.load(Ordering::Acquire);
+            if g1 & 1 != 0 {
+                continue;
+            }
+            let v = unsafe { *STATE.rx_cnt.get() };
+            if STATE.rx_gen.load(Ordering::Acquire) == g1 {
+                return v;
+            }
+        }
+    }
+
+    /// Gate RX stamping to one endpoint (see `Endpoint::<Out>::enable_rx_stamp`).
+    pub(super) fn set_rx_ep(index: usize) {
+        STATE.rx_ep.store(index as u8, Ordering::Relaxed);
     }
 
     /// Opt in: clear the stale SOF flag and unmask CNTR.SOFM. Call once after
@@ -1203,6 +1253,18 @@ impl<'d, T: Instance> Endpoint<'d, T, In> {
                 return Ok(());
             }
         }
+    }
+}
+
+impl<'d, T: Instance> Endpoint<'d, T, Out> {
+    /// Stamp this endpoint's OUT completions (raw SysTick CNT, USB ISR head)
+    /// for the host-clock ping exchange (sd-adc-v2 feature 8 / B2); read the
+    /// latest stamp via [`sof_capture::last_rx_stamp`]. One endpoint per
+    /// device; call after `Builder::build()`.
+    pub fn enable_rx_stamp(&mut self) {
+        let index = self.info.addr.index();
+        assert!(index != 0, "EP0 cannot be the ping endpoint");
+        sof_capture::set_rx_ep(index);
     }
 }
 
