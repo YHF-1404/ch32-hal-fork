@@ -45,6 +45,21 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
 
         let istr = regs.istr().read();
 
+        if istr.sof() && sof_capture::requested() {
+            // SOF timestamp (opt-in, sd-adc-v2 feature 8): stamp FIRST — ahead of
+            // every other arm, so the only latency on the stamp is ISR entry
+            // itself, not the CTR/stream work below — then pair it with the frame
+            // number. If this entry were delayed past the NEXT SOF (>1 ms of
+            // blocked ISRs; not seen with INESTEN off), FNR would already show
+            // the newer frame — the host-side residual gate drops such pairs
+            // instead of letting them bend the clock fit.
+            let cnt = sof_capture::now64();
+            sof_capture::push(cnt, regs.fnr().read().fn_());
+            let mut clear = regs::Istr(!0);
+            clear.set_sof(false);
+            regs.istr().write_value(clear);
+        }
+
         if istr.pmaovr() {
             USBD_PMAOVR_COUNT.fetch_add(1, Ordering::Relaxed);
             let mut clear = regs::Istr(!0);
@@ -306,6 +321,146 @@ mod stream_tx {
         regs.epr(index).write_value(w);
         STATE.armed.store(true, Ordering::Relaxed);
         true
+    }
+}
+
+/// USB SOF TIMESTAMP CAPTURE (sd-adc-v2 LOCAL PATCH, opt-in) — feature 8,
+/// design: sd-adc-v2 `doc/ch32v208-usb-sof-timesync.md`.
+///
+/// The host (or the hub's transaction translator) broadcasts a SOF token every
+/// 1.000 ms; it is the one bus-wide physical event both ends observe, so it
+/// carries the shared timebase. This module latches — at the USB ISR HEAD,
+/// before any CTR/stream work — the 64-bit QingKe SysTick count plus `FNR.FN`
+/// (11-bit frame number) into a lock-free SPSC ring; a firmware task drains it
+/// into `SofTimestampReport(0x2A)` batches and the host fits the affine
+/// node-clock ↔ SOF-grid map. The ISR-entry latency distribution is "clean
+/// floor + one-sided tail", so consumers must lower-envelope/min-filter the
+/// pairs, never average them.
+///
+/// Off by default: until [`sof_capture::enable`] runs, CNTR.SOFM stays masked
+/// and the ISR arm short-circuits — firmware not using the feature (e.g. the
+/// pen) keeps a byte-identical ISR hot path.
+///
+/// Assumes the QingKe-V4 64-bit SysTick (CNTL/CNTH pair; HCLK/8 under the
+/// embassy time driver). The RAW count is reported so the consumer applies the
+/// divisor itself — keeping SOF stamps on the exact same timeline as
+/// `embassy_time::Instant` (and `t_node_ns`), sub-µs fraction included.
+pub mod sof_capture {
+    use core::cell::UnsafeCell;
+    use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+
+    /// One raw SOF observation: SysTick CNT latched at the ISR head + the
+    /// frame number the SOF token carried.
+    #[derive(Debug, Clone, Copy)]
+    pub struct SofRaw {
+        pub cnt: u64,
+        pub frame_n: u16,
+    }
+
+    /// Power of two. 64 slots = 64 ms of buffering at the 1 kHz SOF rate
+    /// (1 KiB); the consumer drains every ~32 ms.
+    const CAP: usize = 64;
+    const MASK: usize = CAP - 1;
+
+    struct State {
+        ring: UnsafeCell<[SofRaw; CAP]>,
+        /// Producer index (masked). Written only by the USB ISR.
+        head: AtomicUsize,
+        /// Consumer index (masked). Written only by [`drain`].
+        tail: AtomicUsize,
+        /// Gate for the ISR arm and CNTR.SOFM (see [`enable`]).
+        requested: AtomicBool,
+        /// Samples dropped on a full ring (consumer stalled). Single writer
+        /// (the ISR) — plain load/store, no RMW (QingKe AMO caution).
+        overflow: AtomicU32,
+    }
+    // SAFETY: strict SPSC — `head` guards producer writes, `tail` guards
+    // consumer reads, acquire/release paired; the slot regions the two sides
+    // touch never overlap.
+    unsafe impl Sync for State {}
+
+    static STATE: State = State {
+        ring: UnsafeCell::new([SofRaw { cnt: 0, frame_n: 0 }; CAP]),
+        head: AtomicUsize::new(0),
+        tail: AtomicUsize::new(0),
+        requested: AtomicBool::new(false),
+        overflow: AtomicU32::new(0),
+    };
+
+    /// Whether [`enable`] has run (checked by the ISR arm and by
+    /// `Driver::start`'s CNTR mask write).
+    #[inline]
+    pub(super) fn requested() -> bool {
+        STATE.requested.load(Ordering::Relaxed)
+    }
+
+    /// Read the 64-bit QingKe SysTick counter: two 32-bit bus reads with the
+    /// classic hi-lo-hi retry rejecting a low-word wrap landing in between
+    /// (every ~358 s at 12 MHz — rare, but a torn read here would inject a
+    /// ~6-minute-period glitch into the clock fit).
+    #[inline(always)]
+    pub(super) fn now64() -> u64 {
+        let stk = crate::pac::SYSTICK;
+        loop {
+            let hi = stk.cnth().read();
+            let lo = stk.cntl().read();
+            if stk.cnth().read() == hi {
+                return ((hi as u64) << 32) | lo as u64;
+            }
+        }
+    }
+
+    /// ISR-context producer: publish one (count, frame number) pair. On a full
+    /// ring the sample is dropped and counted — fresh contiguous history beats
+    /// blocking the USB ISR.
+    #[inline]
+    pub(super) fn push(cnt: u64, frame_n: u16) {
+        let head = STATE.head.load(Ordering::Relaxed);
+        let tail = STATE.tail.load(Ordering::Acquire);
+        if head.wrapping_sub(tail) & MASK == MASK {
+            let n = STATE.overflow.load(Ordering::Relaxed);
+            STATE.overflow.store(n.wrapping_add(1), Ordering::Relaxed);
+            return;
+        }
+        unsafe { (*STATE.ring.get())[head & MASK] = SofRaw { cnt, frame_n } };
+        STATE.head.store((head + 1) & MASK, Ordering::Release);
+    }
+
+    /// Pop up to `out.len()` samples; returns how many were written. Single
+    /// consumer: call from ONE task only.
+    pub fn drain(out: &mut [SofRaw]) -> usize {
+        let head = STATE.head.load(Ordering::Acquire);
+        let mut tail = STATE.tail.load(Ordering::Relaxed);
+        let mut n = 0;
+        while n < out.len() && tail != head {
+            out[n] = unsafe { (*STATE.ring.get())[tail & MASK] };
+            tail = (tail + 1) & MASK;
+            n += 1;
+        }
+        STATE.tail.store(tail, Ordering::Release);
+        n
+    }
+
+    /// Samples dropped on ring overflow since boot.
+    pub fn overflow_count() -> u32 {
+        STATE.overflow.load(Ordering::Relaxed)
+    }
+
+    /// Opt in: clear the stale SOF flag and unmask CNTR.SOFM. Call once after
+    /// `Builder::build()` (same place as `enable_stream_tx`); idempotent. The
+    /// critical section excludes the USB ISR's own CNTR modify (wkup arm) so
+    /// this read-modify-write cannot lose bits.
+    pub fn enable<T: super::Instance>() {
+        STATE.requested.store(true, Ordering::Relaxed);
+        critical_section::with(|_| {
+            let regs = T::regs();
+            // ISTR.SOF has been pending since the bus came up; a stamp paired
+            // with it would be arbitrarily stale. Clear before unmasking.
+            let mut clear = super::regs::Istr(!0);
+            clear.set_sof(false);
+            regs.istr().write_value(clear);
+            regs.cntr().modify(|w| w.set_sofm(true));
+        });
     }
 }
 
@@ -627,6 +782,10 @@ impl<'d, T: Instance> driver::Driver<'d> for Driver<'d, T> {
             w.set_ctrm(true);
             w.set_pmaovrm(true); // DEBUG: interrupt on packet-memory overrun
             w.set_errm(true); // DEBUG: interrupt on bus error
+            // Keep SOF capture armed if enable() ran before this full CNTR
+            // rewrite (nothing else ever full-writes CNTR after start —
+            // bus resets don't touch it).
+            w.set_sofm(sof_capture::requested());
         });
 
         unsafe {
