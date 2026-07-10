@@ -48,13 +48,18 @@ impl<T: Instance> interrupt::typelevel::Handler<T::Interrupt> for InterruptHandl
         if istr.sof() && sof_capture::requested() {
             // SOF timestamp (opt-in, sd-adc-v2 feature 8): stamp FIRST — ahead of
             // every other arm, so the only latency on the stamp is ISR entry
-            // itself, not the CTR/stream work below — then pair it with the frame
-            // number. If this entry were delayed past the NEXT SOF (>1 ms of
-            // blocked ISRs; not seen with INESTEN off), FNR would already show
-            // the newer frame — the host-side residual gate drops such pairs
-            // instead of letting them bend the clock fit.
+            // itself, not the CTR/stream work below.
+            //
+            // Do NOT read FNR here. Bench-measured D8W erratum (2026-07-10,
+            // 82k-SOF capture): an FNR read phase-locked to the SOF event
+            // returns an 11-bit UNIFORMLY RANDOM value 42.6% of the time (every
+            // bit flips at 50%) — the read collides with the SIE's internal
+            // update window. Random-phase reads (the FNR-freeze deadman) are
+            // fine. So the frame number is a software counter here, gently
+            // re-phased from thread mode at a random phase (sof_capture::
+            // resync_frame_to), where a stable double-read is possible.
             let cnt = sof_capture::now64();
-            sof_capture::push(cnt, regs.fnr().read().fn_());
+            sof_capture::on_sof(cnt);
             let mut clear = regs::Istr(!0);
             clear.set_sof(false);
             regs.istr().write_value(clear);
@@ -345,12 +350,23 @@ mod stream_tx {
 /// embassy time driver). The RAW count is reported so the consumer applies the
 /// divisor itself — keeping SOF stamps on the exact same timeline as
 /// `embassy_time::Instant` (and `t_node_ns`), sub-µs fraction included.
+///
+/// FRAME NUMBER: a software counter (+1 per SOF interrupt), NOT a per-SOF FNR
+/// read. D8W erratum, bench-measured on an 82k-SOF capture (2026-07-10): FNR
+/// reads phase-locked to the SOF event return uniformly random garbage 42.6%
+/// of the time (per-bit flip rate exactly 50% — the read collides with the
+/// SIE's update window; same bus-arbitration fragility family as the PCLK1/
+/// PMAOVR and COUNT_RX-clobber quirks). Random-phase reads are sane, so the
+/// consumer re-phases the counter via [`resync_frame_to`] from thread mode
+/// using a stable double-read. The counter can lag by SOFs the SIE never
+/// received (RF glitches) until the next resync — the host's time-delta
+/// cross-check bridges those.
 pub mod sof_capture {
     use core::cell::UnsafeCell;
     use core::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
 
     /// One raw SOF observation: SysTick CNT latched at the ISR head + the
-    /// frame number the SOF token carried.
+    /// software frame counter (low 11 bits, mod-2048 like the wire format).
     #[derive(Debug, Clone, Copy)]
     pub struct SofRaw {
         pub cnt: u64,
@@ -361,6 +377,10 @@ pub mod sof_capture {
     /// (1 KiB); the consumer drains every ~32 ms.
     const CAP: usize = 64;
     const MASK: usize = CAP - 1;
+
+    /// Bit 31 of `pending_adj` = "an adjustment is queued"; low 12 bits = the
+    /// signed (two's-complement, mod-2048) frame-counter delta to apply.
+    const ADJ_FLAG: u32 = 1 << 31;
 
     struct State {
         ring: UnsafeCell<[SofRaw; CAP]>,
@@ -373,6 +393,14 @@ pub mod sof_capture {
         /// Samples dropped on a full ring (consumer stalled). Single writer
         /// (the ISR) — plain load/store, no RMW (QingKe AMO caution).
         overflow: AtomicU32,
+        /// Software frame counter (free-running u32; low 11 bits reported).
+        /// Written only by the ISR (single writer, load/store — no RMW).
+        fn_sw: AtomicU32,
+        /// Phase correction queued by [`resync_frame_to`] (thread) for the ISR
+        /// to fold in at the next SOF. Latest-writer-wins by design.
+        pending_adj: AtomicU32,
+        /// How many resync corrections have been applied (diagnostics).
+        resyncs: AtomicU32,
     }
     // SAFETY: strict SPSC — `head` guards producer writes, `tail` guards
     // consumer reads, acquire/release paired; the slot regions the two sides
@@ -385,6 +413,9 @@ pub mod sof_capture {
         tail: AtomicUsize::new(0),
         requested: AtomicBool::new(false),
         overflow: AtomicU32::new(0),
+        fn_sw: AtomicU32::new(0),
+        pending_adj: AtomicU32::new(0),
+        resyncs: AtomicU32::new(0),
     };
 
     /// Whether [`enable`] has run (checked by the ISR arm and by
@@ -410,11 +441,24 @@ pub mod sof_capture {
         }
     }
 
-    /// ISR-context producer: publish one (count, frame number) pair. On a full
-    /// ring the sample is dropped and counted — fresh contiguous history beats
-    /// blocking the USB ISR.
+    /// ISR-context producer: advance the software frame counter (folding in a
+    /// queued resync correction) and publish one (count, frame) pair. On a
+    /// full ring the sample is dropped and counted — fresh contiguous history
+    /// beats blocking the USB ISR.
     #[inline]
-    pub(super) fn push(cnt: u64, frame_n: u16) {
+    pub(super) fn on_sof(cnt: u64) {
+        let mut fn_sw = STATE.fn_sw.load(Ordering::Relaxed).wrapping_add(1);
+        let adj = STATE.pending_adj.load(Ordering::Relaxed);
+        if adj & ADJ_FLAG != 0 {
+            // sign-extend the 12-bit two's-complement delta
+            let d = ((adj & 0x0FFF) as i32) << 20 >> 20;
+            fn_sw = fn_sw.wrapping_add(d as u32);
+            STATE.pending_adj.store(0, Ordering::Relaxed);
+            let n = STATE.resyncs.load(Ordering::Relaxed);
+            STATE.resyncs.store(n.wrapping_add(1), Ordering::Relaxed);
+        }
+        STATE.fn_sw.store(fn_sw, Ordering::Relaxed);
+
         let head = STATE.head.load(Ordering::Relaxed);
         let tail = STATE.tail.load(Ordering::Acquire);
         if head.wrapping_sub(tail) & MASK == MASK {
@@ -422,8 +466,36 @@ pub mod sof_capture {
             STATE.overflow.store(n.wrapping_add(1), Ordering::Relaxed);
             return;
         }
+        let frame_n = (fn_sw & 0x7FF) as u16;
         unsafe { (*STATE.ring.get())[head & MASK] = SofRaw { cnt, frame_n } };
         STATE.head.store((head + 1) & MASK, Ordering::Release);
+    }
+
+    /// The software frame counter's current mod-2048 value (thread context).
+    pub fn current_frame() -> u16 {
+        (STATE.fn_sw.load(Ordering::Relaxed) & 0x7FF) as u16
+    }
+
+    /// Resync counters applied so far (diagnostics).
+    pub fn resync_count() -> u32 {
+        STATE.resyncs.load(Ordering::Relaxed)
+    }
+
+    /// Queue a phase correction so the software counter converges on
+    /// `fn_true11` (a *trustworthy* FNR.FN reading taken at a RANDOM phase
+    /// with a stable double-read — never inside the SOF window, see the
+    /// module docs). The delta is folded in by the ISR at the next SOF;
+    /// calling again before that overwrites the queued value (latest wins).
+    /// No-op when already in phase.
+    pub fn resync_frame_to(fn_true11: u16) {
+        let cur = current_frame();
+        let d = (fn_true11.wrapping_sub(cur) & 0x7FF) as i32;
+        let sd = if d > 1024 { d - 2048 } else { d };
+        if sd != 0 {
+            STATE
+                .pending_adj
+                .store(ADJ_FLAG | ((sd as u32) & 0x0FFF), Ordering::Relaxed);
+        }
     }
 
     /// Pop up to `out.len()` samples; returns how many were written. Single
